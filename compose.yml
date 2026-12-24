@@ -5,6 +5,9 @@ services:
     environment:
       POLL_INTERVAL: 30s
       NOTIFY_ON_RUNNING_STATE_CHANGE: "true"
+      # Optional: filter by container name, comma-separated, * as wildcard
+      # INCLUDE_CONTAINERS: "myapp-*,database"
+      # EXCLUDE_CONTAINERS: "myapp-worker-*"
       REQUEST_URL: https://example.invalid/webhook
       REQUEST_METHOD: POST
       REQUEST_TIMEOUT: 10s
