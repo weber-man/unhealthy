@@ -30,7 +30,26 @@ All configuration is provided through environment variables.
 | `REQUEST_HEADERS_JSON` | No | `{"Content-Type":"application/json"}` | JSON object of headers to attach to the request. |
 | `REQUEST_CONTENT_TYPE` | No | `application/json` | Convenience override for the `Content-Type` header. |
 | `NOTIFY_ON_RUNNING_STATE_CHANGE` | No | `false` | When `true`, also send a notification if a container changes from Docker state `running` to any other state between polls. |
+| `INCLUDE_CONTAINERS` | No | - | Comma-separated container names or patterns to monitor. When empty, all containers are monitored. See [Filtering containers](#filtering-containers). |
+| `EXCLUDE_CONTAINERS` | No | - | Comma-separated container names or patterns to ignore. Takes precedence over `INCLUDE_CONTAINERS`. |
 | `DOCKER_HOST` | No | Docker default | Optional Docker endpoint override supported by the Docker client. |
+
+## Filtering containers
+
+By default every container is monitored. Use `INCLUDE_CONTAINERS` to monitor only certain containers and `EXCLUDE_CONTAINERS` to ignore some. Both apply to unhealthy and running-state change notifications.
+
+```yaml
+environment:
+  INCLUDE_CONTAINERS: "myapp-*,database"
+  EXCLUDE_CONTAINERS: "myapp-worker-*"
+```
+
+This monitors `database` and every container whose name starts with `myapp-`, except those starting with `myapp-worker-`.
+
+- Patterns are matched against the full container name as shown by `docker ps`, not the Compose service name, and are case-sensitive. `api` does not match `api-2`, but `api*` does.
+- `*` matches any number of characters, `?` a single character, and `[abc]` or `[0-9]` one character from a set.
+- If a container matches both lists, it is ignored.
+- An invalid pattern stops the monitor at startup with an error message.
 
 ## Template variables
 

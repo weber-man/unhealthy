@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -37,6 +38,14 @@ type config struct {
 	headers                    map[string]string
 	httpTimeout                time.Duration
 	notifyOnRunningStateChange bool
+	filter                     containerFilter
+}
+
+// containerFilter selects containers by name using glob patterns. An empty
+// include list matches every container, and exclude takes precedence.
+type containerFilter struct {
+	include []string
+	exclude []string
 }
 
 type monitor struct {
@@ -70,7 +79,8 @@ type dockerClient struct {
 }
 
 type dockerContainerSummary struct {
-	ID string `json:"Id"`
+	ID    string   `json:"Id"`
+	Names []string `json:"Names"`
 }
 
 type dockerContainerInspect struct {
@@ -107,12 +117,14 @@ func main() {
 		lastSeen: make(map[string]containerDetails),
 	}
 
-	log.Printf("starting unhealthy monitor: poll_interval=%s request_method=%s request_timeout=%s docker_host=%s notify_on_running_state_change=%t headers=%s",
+	log.Printf("starting unhealthy monitor: poll_interval=%s request_method=%s request_timeout=%s docker_host=%s notify_on_running_state_change=%t include_containers=%s exclude_containers=%s headers=%s",
 		cfg.pollInterval,
 		cfg.requestMethod,
 		cfg.httpTimeout,
 		dockerClient.displayHost,
 		cfg.notifyOnRunningStateChange,
+		strings.Join(cfg.filter.include, ","),
+		strings.Join(cfg.filter.exclude, ","),
 		strings.Join(sortedHeaderKeys(cfg.headers), ","),
 	)
 
@@ -191,7 +203,51 @@ func loadConfig() (config, error) {
 		cfg.notifyOnRunningStateChange = parsed
 	}
 
+	cfg.filter.include, err = parseNamePatterns(os.Getenv("INCLUDE_CONTAINERS"))
+	if err != nil {
+		return config{}, fmt.Errorf("parse INCLUDE_CONTAINERS: %w", err)
+	}
+
+	cfg.filter.exclude, err = parseNamePatterns(os.Getenv("EXCLUDE_CONTAINERS"))
+	if err != nil {
+		return config{}, fmt.Errorf("parse EXCLUDE_CONTAINERS: %w", err)
+	}
+
 	return cfg, nil
+}
+
+// parseNamePatterns splits a comma-separated list of container name patterns.
+// Empty entries are dropped, as is the leading slash Docker puts before names.
+func parseNamePatterns(value string) ([]string, error) {
+	var patterns []string
+	for _, entry := range strings.Split(value, ",") {
+		pattern := strings.TrimPrefix(strings.TrimSpace(entry), "/")
+		if pattern == "" {
+			continue
+		}
+		if _, err := path.Match(pattern, ""); err != nil {
+			return nil, fmt.Errorf("invalid pattern %q: %w", pattern, err)
+		}
+		patterns = append(patterns, pattern)
+	}
+	return patterns, nil
+}
+
+func (f containerFilter) allows(name string) bool {
+	if matchesAnyPattern(f.exclude, name) {
+		return false
+	}
+	return len(f.include) == 0 || matchesAnyPattern(f.include, name)
+}
+
+func matchesAnyPattern(patterns []string, name string) bool {
+	for _, pattern := range patterns {
+		// Patterns are validated when the configuration is loaded.
+		if matched, _ := path.Match(pattern, name); matched {
+			return true
+		}
+	}
+	return false
 }
 
 func parseTemplate(name, value string) (*template.Template, error) {
@@ -237,7 +293,13 @@ func (m *monitor) check(ctx context.Context) error {
 	alreadyTracked := 0
 	recovered := 0
 	runningStateChanges := 0
+	filtered := 0
 	for _, summary := range containers {
+		if !m.cfg.filter.allows(summary.name()) {
+			filtered++
+			continue
+		}
+
 		details, err := m.docker.inspectContainer(ctx, summary.ID)
 		if err != nil {
 			return err
@@ -301,8 +363,9 @@ func (m *monitor) check(ctx context.Context) error {
 		m.lastSeen[id] = details
 	}
 
-	log.Printf("health check complete: containers=%d unhealthy=%d newly_notified=%d already_tracked=%d recovered=%d running_state_changes=%d active_notifications=%d",
+	log.Printf("health check complete: containers=%d filtered=%d unhealthy=%d newly_notified=%d already_tracked=%d recovered=%d running_state_changes=%d active_notifications=%d",
 		len(currentSeen),
+		filtered,
 		len(unhealthyIDs),
 		newlyNotified,
 		alreadyTracked,
@@ -474,6 +537,18 @@ func (d *dockerClient) listContainers(ctx context.Context) ([]dockerContainerSum
 	}
 
 	return containers, nil
+}
+
+// name returns the container's own name without the leading slash. Docker also
+// lists legacy link aliases such as "/other/alias", which are skipped.
+func (s dockerContainerSummary) name() string {
+	for _, name := range s.Names {
+		name = strings.TrimPrefix(name, "/")
+		if !strings.Contains(name, "/") {
+			return name
+		}
+	}
+	return ""
 }
 
 func (d *dockerClient) inspectContainer(ctx context.Context, id string) (containerDetails, error) {
